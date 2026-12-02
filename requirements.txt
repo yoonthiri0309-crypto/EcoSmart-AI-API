@@ -1,1 +1,7 @@
-FlasktensorflowPillownumpygunicorn
+
+Flask
+tensorflow
+Pillow
+numpy
+gunicorn
+psutil
