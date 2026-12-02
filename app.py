@@ -1,57 +1,43 @@
-import psutil
-import os
-import os
-import time
-import gc
-import logging
 
-# =========================================
-# TENSORFLOW CONFIGURATION
-# =========================================
+import os
+import gc
+import time
+import logging
+import psutil
+
+# -----------------------------------------
+# ENVIRONMENT SETTINGS
+# -----------------------------------------
 
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 
-import tensorflow as tf
 import numpy as np
+import tensorflow as tf
 
 from flask import Flask, request, jsonify
-from PIL import Image, UnidentifiedImageError
+from PIL import Image
 from io import BytesIO
 
-# =========================================
-# LOGGING
-# =========================================
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
-)
-
-logger = logging.getLogger(__name__)
-
-# =========================================
-# TENSORFLOW CPU THREADS
-# =========================================
+# -----------------------------------------
+# TENSORFLOW CPU SETTINGS
+# -----------------------------------------
 
 try:
     tf.config.threading.set_intra_op_parallelism_threads(1)
     tf.config.threading.set_inter_op_parallelism_threads(1)
-
 except RuntimeError:
-    logger.warning("TensorFlow threading was already initialized.")
+    pass
 
-# =========================================
+
+# -----------------------------------------
 # FLASK CONFIGURATION
-# =========================================
+# -----------------------------------------
 
 app = Flask(__name__)
 
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
-
-# =========================================
-# MODEL FILE PATHS
-# =========================================
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -65,40 +51,9 @@ WASTE_MODEL_PATH = os.path.join(
     "EfficientNetB0_Final.keras"
 )
 
-# =========================================
-# LOAD AI MODELS ONCE
-# =========================================
+IMAGE_SIZE = (224, 224)
 
-try:
-
-    logger.info("Loading Binary Model...")
-
-    binary_model = tf.keras.models.load_model(
-        BINARY_MODEL_PATH,
-        compile=False
-    )
-
-    logger.info("Binary Model Loaded Successfully!")
-
-    logger.info("Loading EfficientNetB0 Model...")
-
-    waste_model = tf.keras.models.load_model(
-        WASTE_MODEL_PATH,
-        compile=False
-    )
-
-    logger.info("EfficientNetB0 Model Loaded Successfully!")
-
-except Exception:
-
-    logger.exception("Failed to load AI models.")
-    raise
-
-# =========================================
-# WASTE CATEGORIES
-# =========================================
-
-class_names = [
+CLASS_NAMES = [
     "cardboard",
     "glass",
     "metal",
@@ -107,44 +62,94 @@ class_names = [
     "plastic"
 ]
 
-# =========================================
-# IMAGE PREPROCESSING
-# =========================================
+BINARY_THRESHOLD = 0.5
 
-def preprocess_image(file):
+NORMAL_THRESHOLD = 80
+LOW_CONFIDENCE_THRESHOLD = 50
 
-    with Image.open(BytesIO(file.read())) as image:
 
-        image = image.convert("RGB")
-        image = image.resize((224, 224))
+# -----------------------------------------
+# LOGGING CONFIGURATION
+# -----------------------------------------
 
-        image_array = np.asarray(
-            image,
-            dtype=np.float32
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
+)
+
+
+# -----------------------------------------
+# MEMORY LOGGING FUNCTION
+# -----------------------------------------
+
+def log_memory_usage(stage=""):
+
+    try:
+        process = psutil.Process(os.getpid())
+
+        memory_mb = (
+            process.memory_info().rss / (1024 * 1024)
         )
 
-    image_array = np.expand_dims(
-        image_array,
-        axis=0
-    )
+        logging.info(
+            f"MEMORY USAGE [{stage}]: {memory_mb:.2f} MB"
+        )
 
-    return image_array
+    except Exception as e:
 
-# =========================================
-# HOME ROUTE
-# =========================================
+        logging.warning(
+            f"Unable to read memory usage: {str(e)}"
+        )
+
+
+# -----------------------------------------
+# LOAD BINARY MODEL
+# -----------------------------------------
+
+logging.info("Loading Binary Model...")
+
+binary_model = tf.keras.models.load_model(
+    BINARY_MODEL_PATH,
+    compile=False
+)
+
+logging.info("Binary Model Loaded Successfully!")
+
+log_memory_usage("AFTER BINARY MODEL LOADING")
+
+
+# -----------------------------------------
+# LOAD EFFICIENTNET MODEL
+# -----------------------------------------
+
+logging.info("Loading EfficientNetB0 Model...")
+
+waste_model = tf.keras.models.load_model(
+    WASTE_MODEL_PATH,
+    compile=False
+)
+
+logging.info("EfficientNetB0 Model Loaded Successfully!")
+
+log_memory_usage("AFTER BOTH MODELS LOADING")
+
+
+# -----------------------------------------
+# ROOT ROUTE
+# -----------------------------------------
 
 @app.route("/", methods=["GET"])
 def home():
 
     return jsonify({
         "success": True,
-        "message": "EcoSmart AI API is Running!"
-    })
+        "message": "EcoSmart AI Waste Classification API is running."
+    }), 200
 
-# =========================================
+
+# -----------------------------------------
 # HEALTH CHECK ROUTE
-# =========================================
+# -----------------------------------------
 
 @app.route("/health", methods=["GET"])
 def health():
@@ -153,229 +158,311 @@ def health():
         "success": True,
         "status": "healthy",
         "message": "AI API is ready."
-    })
+    }), 200
 
-# =========================================
-# IMAGE PREDICTION ROUTE
-# =========================================
+
+# -----------------------------------------
+# IMAGE PREPROCESSING
+# -----------------------------------------
+
+def preprocess_image(image_file):
+
+    image = Image.open(
+        BytesIO(image_file.read())
+    )
+
+    image = image.convert("RGB")
+
+    image = image.resize(
+        IMAGE_SIZE,
+        Image.Resampling.BILINEAR
+    )
+
+    image_array = np.asarray(
+        image,
+        dtype=np.float32
+    )
+
+    image_tensor = np.expand_dims(
+        image_array,
+        axis=0
+    )
+
+    return image_tensor
+
+
+# -----------------------------------------
+# PREDICTION ROUTE
+# -----------------------------------------
 
 @app.route("/predict", methods=["POST"])
 def predict():
 
-    if "image" not in request.files:
+    request_start = time.time()
 
-        return jsonify({
-            "success": False,
-            "error": "No image uploaded."
-        }), 400
-
-    file = request.files["image"]
-
-    if file.filename == "":
-
-        return jsonify({
-            "success": False,
-            "error": "No image selected."
-        }), 400
-
-    image_array = None
     image_tensor = None
     binary_prediction = None
     predictions = None
 
-    request_start = time.time()
-
     try:
 
-        # =================================
-        # STEP 1: IMAGE PREPROCESSING
-        # =================================
+        # ---------------------------------
+        # CHECK IMAGE FILE
+        # ---------------------------------
 
-        step_start = time.time()
+        if "image" not in request.files:
 
-        logger.info("STARTING IMAGE PREPROCESSING")
+            return jsonify({
+                "success": False,
+                "error": "No image file provided.",
+                "status": "error"
+            }), 400
 
-        image_array = preprocess_image(file)
+        image_file = request.files["image"]
 
-        image_tensor = tf.convert_to_tensor(
-            image_array,
-            dtype=tf.float32
+        if image_file.filename == "":
+
+            return jsonify({
+                "success": False,
+                "error": "No image selected.",
+                "status": "error"
+            }), 400
+
+        # ---------------------------------
+        # IMAGE PREPROCESSING
+        # ---------------------------------
+
+        logging.info("STARTING IMAGE PREPROCESSING")
+
+        preprocessing_start = time.time()
+
+        image_tensor = preprocess_image(image_file)
+
+        preprocessing_time = (
+            time.time() - preprocessing_start
         )
 
-        logger.info(
-            "IMAGE PREPROCESSING FINISHED: %.2f seconds",
-            time.time() - step_start
+        logging.info(
+            f"IMAGE PREPROCESSING FINISHED: "
+            f"{preprocessing_time:.2f} seconds"
         )
 
-        # =================================
-        # STEP 2: BINARY CLASSIFICATION
-        # =================================
+        log_memory_usage("AFTER PREPROCESSING")
 
-        step_start = time.time()
 
-        logger.info("STARTING BINARY INFERENCE")
+        # ---------------------------------
+        # BINARY MODEL INFERENCE
+        # ---------------------------------
+
+        logging.info("STARTING BINARY INFERENCE")
+
+        binary_start = time.time()
 
         binary_prediction = binary_model(
             image_tensor,
             training=False
         ).numpy()
 
-        logger.info(
-            "BINARY INFERENCE FINISHED: %.2f seconds",
-            time.time() - step_start
+        binary_time = time.time() - binary_start
+
+        logging.info(
+            f"BINARY INFERENCE FINISHED: "
+            f"{binary_time:.2f} seconds"
         )
 
-        if binary_prediction.size != 1:
+        log_memory_usage("AFTER BINARY INFERENCE")
 
-            raise ValueError(
-                "Unexpected Binary Model output shape."
-            )
 
-        waste_probability = float(
-            binary_prediction.reshape(-1)[0]
+        # ---------------------------------
+        # BINARY CLASSIFICATION
+        # 0 = NON-WASTE
+        # 1 = WASTE
+        # ---------------------------------
+
+        binary_score = float(
+            np.squeeze(binary_prediction)
         )
 
-        if not 0 <= waste_probability <= 1:
+        if binary_score < BINARY_THRESHOLD:
 
-            raise ValueError(
-                "Binary Model output is not a probability."
+            logging.info(
+                "IMAGE CLASSIFIED AS NON-WASTE"
             )
-
-        # 0 = Non-Waste
-        # 1 = Waste
-
-        if waste_probability < 0.5:
-
-            logger.info("NON-WASTE IMAGE DETECTED")
 
             return jsonify({
                 "success": False,
-                "status": "non_waste",
-                "error": "This image is not recognized as waste."
+                "error": "This image is not recognized as waste.",
+                "status": "non_waste"
             }), 200
 
-        # =================================
-        # STEP 3: EFFICIENTNET CLASSIFICATION
-        # =================================
 
-        step_start = time.time()
+        # ---------------------------------
+        # EFFICIENTNET INFERENCE
+        # ---------------------------------
 
-        logger.info("STARTING EFFICIENTNET INFERENCE")
+        logging.info(
+            "STARTING EFFICIENTNET INFERENCE"
+        )
+
+        efficientnet_start = time.time()
 
         predictions = waste_model(
             image_tensor,
             training=False
         ).numpy()
 
-        logger.info(
-            "EFFICIENTNET INFERENCE FINISHED: %.2f seconds",
-            time.time() - step_start
+        efficientnet_time = (
+            time.time() - efficientnet_start
         )
 
-        if predictions.shape != (1, len(class_names)):
+        logging.info(
+            f"EFFICIENTNET INFERENCE FINISHED: "
+            f"{efficientnet_time:.2f} seconds"
+        )
 
-            raise ValueError(
-                "Unexpected EfficientNetB0 output shape."
-            )
+        log_memory_usage("AFTER EFFICIENTNET INFERENCE")
+
+
+        # ---------------------------------
+        # GET PREDICTED CATEGORY
+        # ---------------------------------
 
         predicted_index = int(
             np.argmax(predictions[0])
         )
 
-        category = class_names[predicted_index]
-
         confidence = float(
             predictions[0][predicted_index] * 100
         )
 
-        # =================================
-        # STEP 4: CONFIDENCE CHECK
-        # =================================
+        predicted_category = CLASS_NAMES[
+            predicted_index
+        ]
 
-        if confidence >= 80:
 
-            status = "normal"
+        # ---------------------------------
+        # CONFIDENCE THRESHOLD
+        # ---------------------------------
 
-        elif confidence >= 50:
+        if confidence < LOW_CONFIDENCE_THRESHOLD:
 
-            status = "low_confidence"
-
-        else:
-
-            logger.info("UNCERTAIN CLASSIFICATION")
+            logging.info(
+                f"UNCERTAIN PREDICTION: "
+                f"{confidence:.2f}%"
+            )
 
             return jsonify({
                 "success": False,
-                "status": "uncertain",
-                "error": "AI cannot confidently classify this image."
+                "error": "AI cannot confidently classify this image.",
+                "status": "uncertain"
             }), 200
 
-        # =================================
-        # STEP 5: RETURN RESULT
-        # =================================
 
-        logger.info(
-            "PREDICTION COMPLETED: %s (%.2f%%)",
-            category,
-            confidence
+        elif confidence < NORMAL_THRESHOLD:
+
+            classification_status = "low_confidence"
+
+
+        else:
+
+            classification_status = "normal"
+
+
+        # ---------------------------------
+        # SUCCESS RESPONSE
+        # ---------------------------------
+
+        logging.info(
+            f"PREDICTION COMPLETED: "
+            f"{predicted_category} ({confidence:.2f}%)"
+        )
+
+        logging.info(
+            f"CLASSIFICATION STATUS: "
+            f"{classification_status}"
+        )
+
+        log_memory_usage("AFTER PREDICTION")
+
+        total_time = time.time() - request_start
+
+        logging.info(
+            f"TOTAL REQUEST TIME: "
+            f"{total_time:.2f} seconds"
         )
 
         return jsonify({
+
             "success": True,
-            "status": status,
-            "category": category,
-            "confidence": round(confidence, 2)
+
+            "category": predicted_category,
+
+            "confidence": round(confidence, 2),
+
+            "status": classification_status
+
         }), 200
 
-    except UnidentifiedImageError:
+
+    except Exception as e:
+
+        logging.exception(
+            "PREDICTION ERROR"
+        )
 
         return jsonify({
+
             "success": False,
-            "error": "Invalid image file."
-        }), 400
 
-    except Exception:
+            "error": str(e),
 
-        logger.exception("Prediction failed.")
+            "status": "error"
 
-        return jsonify({
-            "success": False,
-            "error": "An error occurred during image classification."
         }), 500
+
 
     finally:
 
-        image_array = None
+        # ---------------------------------
+        # CLEANUP
+        # ---------------------------------
+
         image_tensor = None
         binary_prediction = None
         predictions = None
 
         gc.collect()
 
-        logger.info(
-            "TOTAL REQUEST TIME: %.2f seconds",
-            time.time() - request_start
-        )
+        log_memory_usage("AFTER GARBAGE COLLECTION")
 
-# =========================================
-# FILE SIZE ERROR HANDLER
-# =========================================
+
+# -----------------------------------------
+# FILE TOO LARGE ERROR
+# -----------------------------------------
 
 @app.errorhandler(413)
 def file_too_large(error):
 
     return jsonify({
+
         "success": False,
-        "error": "Image size must not exceed 10 MB."
+
+        "error": "Image size exceeds the 10MB limit.",
+
+        "status": "error"
+
     }), 413
 
-# =========================================
-# RUN FLASK API
-# =========================================
+
+# -----------------------------------------
+# RUN APPLICATION
+# -----------------------------------------
 
 if __name__ == "__main__":
 
-    port = int(os.environ.get("PORT", 5000))
+    port = int(
+        os.environ.get("PORT", 10000)
+    )
 
     app.run(
         host="0.0.0.0",
