@@ -1,6 +1,16 @@
 
 import os
+import time
+import gc
 import logging
+
+# =========================================
+# TENSORFLOW CONFIGURATION
+# =========================================
+
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
+
 import tensorflow as tf
 import numpy as np
 
@@ -8,6 +18,27 @@ from flask import Flask, request, jsonify
 from PIL import Image, UnidentifiedImageError
 from io import BytesIO
 
+# =========================================
+# LOGGING
+# =========================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
+)
+
+logger = logging.getLogger(__name__)
+
+# =========================================
+# TENSORFLOW CPU THREADS
+# =========================================
+
+try:
+    tf.config.threading.set_intra_op_parallelism_threads(1)
+    tf.config.threading.set_inter_op_parallelism_threads(1)
+
+except RuntimeError:
+    logger.warning("TensorFlow threading was already initialized.")
 
 # =========================================
 # FLASK CONFIGURATION
@@ -16,9 +47,6 @@ from io import BytesIO
 app = Flask(__name__)
 
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
-
-logging.basicConfig(level=logging.INFO)
-
 
 # =========================================
 # MODEL FILE PATHS
@@ -36,36 +64,34 @@ WASTE_MODEL_PATH = os.path.join(
     "EfficientNetB0_Final.keras"
 )
 
-
 # =========================================
-# LOAD AI MODELS
+# LOAD AI MODELS ONCE
 # =========================================
 
 try:
 
-    logging.info("Loading Binary Model...")
+    logger.info("Loading Binary Model...")
 
     binary_model = tf.keras.models.load_model(
         BINARY_MODEL_PATH,
         compile=False
     )
 
-    logging.info("Binary Model Loaded Successfully!")
+    logger.info("Binary Model Loaded Successfully!")
 
-    logging.info("Loading EfficientNetB0 Model...")
+    logger.info("Loading EfficientNetB0 Model...")
 
     waste_model = tf.keras.models.load_model(
         WASTE_MODEL_PATH,
         compile=False
     )
 
-    logging.info("EfficientNetB0 Model Loaded Successfully!")
+    logger.info("EfficientNetB0 Model Loaded Successfully!")
 
 except Exception:
 
-    logging.exception("Failed to load AI models.")
+    logger.exception("Failed to load AI models.")
     raise
-
 
 # =========================================
 # WASTE CATEGORIES
@@ -80,23 +106,21 @@ class_names = [
     "plastic"
 ]
 
-
 # =========================================
 # IMAGE PREPROCESSING
 # =========================================
 
 def preprocess_image(file):
 
-    image = Image.open(
-        BytesIO(file.read())
-    ).convert("RGB")
+    with Image.open(BytesIO(file.read())) as image:
 
-    image = image.resize((224, 224))
+        image = image.convert("RGB")
+        image = image.resize((224, 224))
 
-    image_array = np.array(
-        image,
-        dtype=np.float32
-    )
+        image_array = np.asarray(
+            image,
+            dtype=np.float32
+        )
 
     image_array = np.expand_dims(
         image_array,
@@ -104,7 +128,6 @@ def preprocess_image(file):
     )
 
     return image_array
-
 
 # =========================================
 # HOME ROUTE
@@ -117,7 +140,6 @@ def home():
         "success": True,
         "message": "EcoSmart AI API is Running!"
     })
-
 
 # =========================================
 # HEALTH CHECK ROUTE
@@ -132,15 +154,12 @@ def health():
         "message": "AI API is ready."
     })
 
-
 # =========================================
 # IMAGE PREDICTION ROUTE
 # =========================================
 
 @app.route("/predict", methods=["POST"])
 def predict():
-
-    # Check uploaded image
 
     if "image" not in request.files:
 
@@ -158,34 +177,61 @@ def predict():
             "error": "No image selected."
         }), 400
 
+    image_array = None
+    image_tensor = None
+    binary_prediction = None
+    predictions = None
+
+    request_start = time.time()
+
     try:
 
         # =================================
         # STEP 1: IMAGE PREPROCESSING
         # =================================
 
+        step_start = time.time()
+
+        logger.info("STARTING IMAGE PREPROCESSING")
+
         image_array = preprocess_image(file)
+
+        image_tensor = tf.convert_to_tensor(
+            image_array,
+            dtype=tf.float32
+        )
+
+        logger.info(
+            "IMAGE PREPROCESSING FINISHED: %.2f seconds",
+            time.time() - step_start
+        )
 
         # =================================
         # STEP 2: BINARY CLASSIFICATION
         # =================================
 
-        binary_prediction = binary_model.predict(
-            image_array,
-            verbose=0
+        step_start = time.time()
+
+        logger.info("STARTING BINARY INFERENCE")
+
+        binary_prediction = binary_model(
+            image_tensor,
+            training=False
+        ).numpy()
+
+        logger.info(
+            "BINARY INFERENCE FINISHED: %.2f seconds",
+            time.time() - step_start
         )
 
-        binary_output = np.array(binary_prediction)
-
-        # This implementation expects one sigmoid output.
-        if binary_output.size != 1:
+        if binary_prediction.size != 1:
 
             raise ValueError(
                 "Unexpected Binary Model output shape."
             )
 
         waste_probability = float(
-            binary_output.reshape(-1)[0]
+            binary_prediction.reshape(-1)[0]
         )
 
         if not 0 <= waste_probability <= 1:
@@ -194,13 +240,12 @@ def predict():
                 "Binary Model output is not a probability."
             )
 
-        # IMPORTANT:
-        # This assumes sigmoid output:
         # 0 = Non-Waste
         # 1 = Waste
-        # Confirm this mapping against training labels.
 
         if waste_probability < 0.5:
+
+            logger.info("NON-WASTE IMAGE DETECTED")
 
             return jsonify({
                 "success": False,
@@ -209,15 +254,22 @@ def predict():
             }), 200
 
         # =================================
-        # STEP 3: SIX-CLASS CLASSIFICATION
+        # STEP 3: EFFICIENTNET CLASSIFICATION
         # =================================
 
-        predictions = waste_model.predict(
-            image_array,
-            verbose=0
-        )
+        step_start = time.time()
 
-        predictions = np.array(predictions)
+        logger.info("STARTING EFFICIENTNET INFERENCE")
+
+        predictions = waste_model(
+            image_tensor,
+            training=False
+        ).numpy()
+
+        logger.info(
+            "EFFICIENTNET INFERENCE FINISHED: %.2f seconds",
+            time.time() - step_start
+        )
 
         if predictions.shape != (1, len(class_names)):
 
@@ -249,6 +301,8 @@ def predict():
 
         else:
 
+            logger.info("UNCERTAIN CLASSIFICATION")
+
             return jsonify({
                 "success": False,
                 "status": "uncertain",
@@ -258,6 +312,12 @@ def predict():
         # =================================
         # STEP 5: RETURN RESULT
         # =================================
+
+        logger.info(
+            "PREDICTION COMPLETED: %s (%.2f%%)",
+            category,
+            confidence
+        )
 
         return jsonify({
             "success": True,
@@ -275,13 +335,26 @@ def predict():
 
     except Exception:
 
-        logging.exception("Prediction failed.")
+        logger.exception("Prediction failed.")
 
         return jsonify({
             "success": False,
             "error": "An error occurred during image classification."
         }), 500
 
+    finally:
+
+        image_array = None
+        image_tensor = None
+        binary_prediction = None
+        predictions = None
+
+        gc.collect()
+
+        logger.info(
+            "TOTAL REQUEST TIME: %.2f seconds",
+            time.time() - request_start
+        )
 
 # =========================================
 # FILE SIZE ERROR HANDLER
@@ -294,7 +367,6 @@ def file_too_large(error):
         "success": False,
         "error": "Image size must not exceed 10 MB."
     }), 413
-
 
 # =========================================
 # RUN FLASK API
